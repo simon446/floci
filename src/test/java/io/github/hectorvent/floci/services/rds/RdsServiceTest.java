@@ -108,7 +108,8 @@ class RdsServiceTest {
     void deleteDbClusterFailsWhenMembersRemain() {
         DbCluster cluster = rdsService.createDbCluster("cluster1", "postgres", "13",
                 "admin", "password", "dbname", false, null);
-        cluster.getDbClusterMembers().add("instance-1");
+        cluster.getMembers().add(new io.github.hectorvent.floci.services.rds.model.ClusterMember(
+                "instance-1", 1, io.github.hectorvent.floci.services.rds.model.DbInstanceRole.READER));
 
         AwsException exception = assertThrows(AwsException.class,
                 () -> rdsService.deleteDbCluster("cluster1"));

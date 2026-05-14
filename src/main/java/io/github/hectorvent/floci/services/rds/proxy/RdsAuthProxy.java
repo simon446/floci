@@ -8,18 +8,21 @@ import java.net.ServerSocket;
 import java.net.Socket;
 
 /**
- * TCP auth proxy for a single RDS DB instance or cluster.
+ * TCP auth proxy for a single RDS DB instance or cluster endpoint.
  * Dispatches to the appropriate engine-specific protocol handler for the
  * auth intercept, then bridges client ↔ backend transparently.
+ *
+ * <p>The backend host/port is resolved per-connection via a {@link BackendResolver}.
+ * This lets the writer endpoint of an Aurora cluster re-target to a new primary after
+ * failover, and the reader endpoint round-robin across readers, without restarting the proxy.
  */
 public class RdsAuthProxy {
 
     private static final Logger LOG = Logger.getLogger(RdsAuthProxy.class);
 
-    private final int backendPort;
     private final boolean iamEnabled;
     private final String instanceId;
-    private final String backendHost;
+    private final BackendResolver backendResolver;
     private final String masterUsername;
     private final String masterPassword;
     private final String dbName;
@@ -30,13 +33,12 @@ public class RdsAuthProxy {
     private volatile boolean running;
     private ServerSocket serverSocket;
 
-    public RdsAuthProxy(String instanceId, String backendHost, int backendPort,
+    public RdsAuthProxy(String instanceId, BackendResolver backendResolver,
                         DatabaseEngine engine, boolean iamEnabled,
                         String masterUsername, String masterPassword, String dbName,
                         RdsSigV4Validator sigV4, PasswordValidator passwordValidator) {
         this.instanceId = instanceId;
-        this.backendHost = backendHost;
-        this.backendPort = backendPort;
+        this.backendResolver = backendResolver;
         this.engine = engine;
         this.iamEnabled = iamEnabled;
         this.masterUsername = masterUsername;
@@ -50,8 +52,7 @@ public class RdsAuthProxy {
         serverSocket = new ServerSocket(proxyPort);
         running = true;
         Thread.ofVirtual().name("rds-proxy-accept-" + instanceId).start(this::acceptLoop);
-        LOG.infov("RDS proxy started for instance {0} on port {1} → {2}:{3}",
-                instanceId, proxyPort, backendHost, backendPort);
+        LOG.infov("RDS proxy started for instance {0} on port {1}", instanceId, proxyPort);
     }
 
     public void stop() {
@@ -83,7 +84,15 @@ public class RdsAuthProxy {
     private void handleConnection(Socket client) {
         try {
             client.setTcpNoDelay(true);
-            Socket backend = new Socket(backendHost, backendPort);
+
+            BackendResolver.HostPort target = backendResolver.resolve();
+            if (target == null) {
+                LOG.debugv("No backend available for {0}; closing client connection", instanceId);
+                closeQuietly(client);
+                return;
+            }
+
+            Socket backend = new Socket(target.host(), target.port());
             backend.setTcpNoDelay(true);
 
             switch (engine) {

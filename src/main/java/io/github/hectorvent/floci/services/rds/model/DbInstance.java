@@ -28,6 +28,10 @@ public class DbInstance {
     private String dockerVolumeName; // null in in-memory mode; "floci-rds-<id>" otherwise
     private String volumeId; // 6-char hex, generated once at creation; null on older persisted resources
 
+    // Aurora cluster membership — null for standalone instances
+    private DbInstanceRole instanceRole;
+    private int promotionTier = 1;
+
     // Transient — not persisted; restored on startup by re-launching containers
     private transient String containerId;
     private transient String containerHost;
@@ -116,6 +120,12 @@ public class DbInstance {
 
     public String getVolumeId() { return volumeId; }
     public void setVolumeId(String volumeId) { this.volumeId = volumeId; }
+
+    public DbInstanceRole getInstanceRole() { return instanceRole; }
+    public void setInstanceRole(DbInstanceRole instanceRole) { this.instanceRole = instanceRole; }
+
+    public int getPromotionTier() { return promotionTier; }
+    public void setPromotionTier(int promotionTier) { this.promotionTier = promotionTier; }
 
     public String getContainerId() { return containerId; }
     public void setContainerId(String containerId) { this.containerId = containerId; }

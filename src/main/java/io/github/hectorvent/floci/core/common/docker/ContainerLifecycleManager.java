@@ -2,26 +2,35 @@ package io.github.hectorvent.floci.core.common.docker;
 
 import io.github.hectorvent.floci.services.lambda.launcher.ImageCacheService;
 import com.github.dockerjava.api.DockerClient;
+import com.github.dockerjava.api.async.ResultCallback;
 import com.github.dockerjava.api.command.CreateContainerCmd;
 import com.github.dockerjava.api.command.CreateContainerResponse;
 import com.github.dockerjava.api.command.InspectContainerResponse;
+import com.github.dockerjava.api.command.InspectExecResponse;
 import com.github.dockerjava.api.exception.DockerException;
 import com.github.dockerjava.api.exception.NotFoundException;
 import com.github.dockerjava.api.model.Bind;
 import com.github.dockerjava.api.model.Container;
 import com.github.dockerjava.api.model.ContainerNetwork;
 import com.github.dockerjava.api.model.ExposedPort;
+import com.github.dockerjava.api.model.Frame;
 import com.github.dockerjava.api.model.HostConfig;
 import com.github.dockerjava.api.model.Ports;
+import com.github.dockerjava.api.model.WaitResponse;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
 
+import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Manages Docker container lifecycle operations including create, start, stop, and remove.
@@ -171,6 +180,122 @@ public class ContainerLifecycleManager {
             // Already gone
         } catch (Exception e) {
             LOG.warnv("Error removing container {0}: {1}", containerId, e.getMessage());
+        }
+    }
+
+    /**
+     * Runs a command inside a running container and waits for it to complete.
+     * Captures stdout and stderr (multiplexed into one buffer by docker), returns
+     * the exit code. Throws if the command exceeds the timeout.
+     */
+    public ExecResult exec(String containerId, List<String> cmd, long timeoutSeconds) {
+        String execId = dockerClient.execCreateCmd(containerId)
+                .withCmd(cmd.toArray(new String[0]))
+                .withAttachStdout(true)
+                .withAttachStderr(true)
+                .exec()
+                .getId();
+
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        CountDownLatch latch = new CountDownLatch(1);
+
+        dockerClient.execStartCmd(execId).exec(new ResultCallback.Adapter<Frame>() {
+            @Override
+            public void onNext(Frame frame) {
+                if (frame.getPayload() != null) {
+                    try { output.write(frame.getPayload()); } catch (IOException ignored) {}
+                }
+            }
+            @Override
+            public void onComplete() { latch.countDown(); }
+            @Override
+            public void onError(Throwable t) { latch.countDown(); }
+        });
+
+        boolean completed;
+        try {
+            completed = latch.await(timeoutSeconds, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException("Exec interrupted in container " + containerId, e);
+        }
+        if (!completed) {
+            throw new RuntimeException("Exec timed out after " + timeoutSeconds + "s in container " + containerId);
+        }
+
+        InspectExecResponse inspect = dockerClient.inspectExecCmd(execId).exec();
+        Long exit = inspect.getExitCodeLong();
+        int exitCode = exit != null ? exit.intValue() : -1;
+        return new ExecResult(exitCode, output.toString(StandardCharsets.UTF_8));
+    }
+
+    /**
+     * Runs a short-lived helper container: creates it, starts it, waits for it to exit,
+     * captures combined stdout+stderr, then removes it. Used for one-shot operations like
+     * {@code pg_basebackup} where the helper container shares a volume with the eventual
+     * long-running container.
+     */
+    public OneShotResult runOneShot(ContainerSpec spec, long timeoutSeconds) {
+        String containerId = create(spec);
+        try {
+            dockerClient.startContainerCmd(containerId).exec();
+
+            // Stream logs in background so we capture output before the container is removed
+            ByteArrayOutputStream output = new ByteArrayOutputStream();
+            CountDownLatch logLatch = new CountDownLatch(1);
+            dockerClient.logContainerCmd(containerId)
+                    .withFollowStream(true)
+                    .withStdOut(true)
+                    .withStdErr(true)
+                    .exec(new ResultCallback.Adapter<Frame>() {
+                        @Override
+                        public void onNext(Frame frame) {
+                            if (frame.getPayload() != null) {
+                                try { output.write(frame.getPayload()); } catch (IOException ignored) {}
+                            }
+                        }
+                        @Override
+                        public void onComplete() { logLatch.countDown(); }
+                        @Override
+                        public void onError(Throwable t) { logLatch.countDown(); }
+                    });
+
+            // Wait for container exit
+            CountDownLatch exitLatch = new CountDownLatch(1);
+            int[] exitCode = { -1 };
+            dockerClient.waitContainerCmd(containerId).exec(new ResultCallback.Adapter<WaitResponse>() {
+                @Override
+                public void onNext(WaitResponse resp) {
+                    if (resp.getStatusCode() != null) {
+                        exitCode[0] = resp.getStatusCode();
+                    }
+                }
+                @Override
+                public void onComplete() { exitLatch.countDown(); }
+                @Override
+                public void onError(Throwable t) { exitLatch.countDown(); }
+            });
+
+            boolean exited;
+            try {
+                exited = exitLatch.await(timeoutSeconds, TimeUnit.SECONDS);
+                // Give the log stream a brief moment to flush
+                logLatch.await(2, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new RuntimeException("One-shot container interrupted", e);
+            }
+            if (!exited) {
+                throw new RuntimeException("One-shot container timed out after " + timeoutSeconds + "s");
+            }
+
+            return new OneShotResult(exitCode[0], output.toString(StandardCharsets.UTF_8));
+        } finally {
+            try {
+                dockerClient.removeContainerCmd(containerId).withForce(true).exec();
+            } catch (Exception e) {
+                LOG.debugv("Error removing one-shot container {0}: {1}", containerId, e.getMessage());
+            }
         }
     }
 
@@ -520,5 +645,20 @@ public class ContainerLifecycleManager {
         public String toString() {
             return host + ":" + port;
         }
+    }
+
+    /**
+     * Result of {@link #exec(String, List, long)}: exit code and captured output.
+     * Docker multiplexes stdout/stderr into a single stream so they are combined here.
+     */
+    public record ExecResult(int exitCode, String output) {
+        public boolean isSuccess() { return exitCode == 0; }
+    }
+
+    /**
+     * Result of {@link #runOneShot(ContainerSpec, long)}: exit code and captured logs.
+     */
+    public record OneShotResult(int exitCode, String output) {
+        public boolean isSuccess() { return exitCode == 0; }
     }
 }

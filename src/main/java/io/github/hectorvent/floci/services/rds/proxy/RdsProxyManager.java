@@ -9,7 +9,8 @@ import java.io.IOException;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Registry of all active RDS auth proxies. One proxy per DB instance or cluster.
+ * Registry of all active RDS auth proxies. One proxy per DB instance, plus the
+ * writer-endpoint and reader-endpoint proxies for each Aurora cluster.
  */
 @ApplicationScoped
 public class RdsProxyManager {
@@ -24,12 +25,28 @@ public class RdsProxyManager {
         this.sigV4Validator = sigV4Validator;
     }
 
+    /**
+     * Starts a proxy with a fixed backend (single instance, no failover).
+     */
     public void startProxy(String instanceId, DatabaseEngine engine, boolean iamEnabled,
                            int proxyPort, String backendHost, int backendPort,
                            String masterUsername, String masterPassword, String dbName,
                            RdsAuthProxy.PasswordValidator passwordValidator) {
+        startProxy(instanceId, engine, iamEnabled, proxyPort,
+                BackendResolver.fixed(backendHost, backendPort),
+                masterUsername, masterPassword, dbName, passwordValidator);
+    }
+
+    /**
+     * Starts a proxy with a dynamic backend resolver — used for Aurora cluster
+     * writer and reader endpoints, which need to re-target on failover.
+     */
+    public void startProxy(String instanceId, DatabaseEngine engine, boolean iamEnabled,
+                           int proxyPort, BackendResolver backendResolver,
+                           String masterUsername, String masterPassword, String dbName,
+                           RdsAuthProxy.PasswordValidator passwordValidator) {
         RdsAuthProxy proxy = new RdsAuthProxy(
-                instanceId, backendHost, backendPort, engine, iamEnabled,
+                instanceId, backendResolver, engine, iamEnabled,
                 masterUsername, masterPassword, dbName, sigV4Validator, passwordValidator);
         try {
             proxy.start(proxyPort);

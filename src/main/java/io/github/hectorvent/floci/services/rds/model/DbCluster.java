@@ -5,6 +5,7 @@ import io.quarkus.runtime.annotations.RegisterForReflection;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 
 @RegisterForReflection
 public class DbCluster {
@@ -19,17 +20,29 @@ public class DbCluster {
     private DbEndpoint endpoint;
     private DbEndpoint readerEndpoint;
     private boolean iamDatabaseAuthenticationEnabled;
-    private List<String> dbClusterMembers = new ArrayList<>();
+    private List<ClusterMember> members = new ArrayList<>();
     private String parameterGroupName;
     private String dbClusterResourceId;
     private String dbClusterArn;
     private Instant createdAt;
-    private int proxyPort;
+    private int proxyPort;          // writer endpoint port
+    private int readerProxyPort;    // reader endpoint port (Aurora clusters only)
 
     private String dockerVolumeName;
     private String volumeId;
 
-    // Transient — not persisted
+    // Aurora replication state — null for non-Aurora clusters
+    private String replicationPassword;
+
+    // Set on RestoreDBClusterFromSnapshot; consumed (cleared to null) when the first
+    // member is added so the restore happens exactly once.
+    private String restoreFromSnapshotId;
+
+    // True when this cluster uses real streaming replication and supports FailoverDBCluster.
+    // False for legacy single-container clusters (engine=postgres/mysql/mariadb).
+    private boolean auroraMode;
+
+    // Transient — not persisted. For legacy single-container clusters only.
     private transient String containerId;
     private transient String containerHost;
     private transient int containerPort;
@@ -39,7 +52,7 @@ public class DbCluster {
     public DbCluster(String dbClusterIdentifier, DatabaseEngine engine, String engineVersion,
                      String masterUsername, String masterPassword, String databaseName,
                      DbInstanceStatus status, DbEndpoint endpoint, DbEndpoint readerEndpoint,
-                     boolean iamDatabaseAuthenticationEnabled, List<String> dbClusterMembers,
+                     boolean iamDatabaseAuthenticationEnabled, List<ClusterMember> members,
                      String parameterGroupName, Instant createdAt, int proxyPort) {
         this.dbClusterIdentifier = dbClusterIdentifier;
         this.engine = engine;
@@ -51,7 +64,7 @@ public class DbCluster {
         this.endpoint = endpoint;
         this.readerEndpoint = readerEndpoint;
         this.iamDatabaseAuthenticationEnabled = iamDatabaseAuthenticationEnabled;
-        this.dbClusterMembers = dbClusterMembers != null ? new ArrayList<>(dbClusterMembers) : new ArrayList<>();
+        this.members = members != null ? new ArrayList<>(members) : new ArrayList<>();
         this.parameterGroupName = parameterGroupName;
         this.createdAt = createdAt;
         this.proxyPort = proxyPort;
@@ -89,8 +102,8 @@ public class DbCluster {
         this.iamDatabaseAuthenticationEnabled = iamDatabaseAuthenticationEnabled;
     }
 
-    public List<String> getDbClusterMembers() { return dbClusterMembers; }
-    public void setDbClusterMembers(List<String> dbClusterMembers) { this.dbClusterMembers = dbClusterMembers; }
+    public List<ClusterMember> getMembers() { return members; }
+    public void setMembers(List<ClusterMember> members) { this.members = members; }
 
     public String getParameterGroupName() { return parameterGroupName; }
     public void setParameterGroupName(String parameterGroupName) { this.parameterGroupName = parameterGroupName; }
@@ -107,11 +120,23 @@ public class DbCluster {
     public int getProxyPort() { return proxyPort; }
     public void setProxyPort(int proxyPort) { this.proxyPort = proxyPort; }
 
+    public int getReaderProxyPort() { return readerProxyPort; }
+    public void setReaderProxyPort(int readerProxyPort) { this.readerProxyPort = readerProxyPort; }
+
     public String getDockerVolumeName() { return dockerVolumeName; }
     public void setDockerVolumeName(String dockerVolumeName) { this.dockerVolumeName = dockerVolumeName; }
 
     public String getVolumeId() { return volumeId; }
     public void setVolumeId(String volumeId) { this.volumeId = volumeId; }
+
+    public String getReplicationPassword() { return replicationPassword; }
+    public void setReplicationPassword(String replicationPassword) { this.replicationPassword = replicationPassword; }
+
+    public String getRestoreFromSnapshotId() { return restoreFromSnapshotId; }
+    public void setRestoreFromSnapshotId(String restoreFromSnapshotId) { this.restoreFromSnapshotId = restoreFromSnapshotId; }
+
+    public boolean isAuroraMode() { return auroraMode; }
+    public void setAuroraMode(boolean auroraMode) { this.auroraMode = auroraMode; }
 
     public String getContainerId() { return containerId; }
     public void setContainerId(String containerId) { this.containerId = containerId; }
@@ -121,4 +146,18 @@ public class DbCluster {
 
     public int getContainerPort() { return containerPort; }
     public void setContainerPort(int containerPort) { this.containerPort = containerPort; }
+
+    // ── Member helpers ────────────────────────────────────────────────────────
+
+    public Optional<ClusterMember> findMember(String instanceId) {
+        return members.stream().filter(m -> m.getDbInstanceIdentifier().equals(instanceId)).findFirst();
+    }
+
+    public Optional<ClusterMember> getPrimaryMember() {
+        return members.stream().filter(ClusterMember::isWriter).findFirst();
+    }
+
+    public List<ClusterMember> getReaderMembers() {
+        return members.stream().filter(m -> !m.isWriter()).toList();
+    }
 }
